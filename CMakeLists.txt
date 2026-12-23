@@ -15,8 +15,7 @@ qt_standard_project_setup()
 include(FetchContent)
 FetchContent_Declare(litehtml
   GIT_REPOSITORY https://github.com/litehtml/litehtml.git
-  GIT_TAG        master
-  GIT_SHALLOW    ON)
+  GIT_TAG        eb1c8f3656142d60ef5e1bff4016159406ddb448)
 # Do not lint/analyze the third-party dependency (its clang-tidy runs with
 # -warnings-as-errors and needs a clang-configured libstdc++).
 set(LITEHTML_ENABLE_LINT OFF CACHE BOOL "" FORCE)
