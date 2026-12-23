@@ -5,6 +5,7 @@
 
 #include <ces/account.h>
 #include <ces/buffer.h>
+#include <ces/cesplex/bind_client.h>
 #include <ces/cesplex/wire.h>
 #include <ces/l2/compute_client.h>
 #include <ces/l2/file_client.h>
@@ -40,6 +41,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <random>
 #include <span>
@@ -124,6 +126,7 @@ class Dialer {
     minx::RudpConfig rcfg{};
     rcfg.maxChannelsPerPeer = 2;
     rcfg.baseTickInterval = std::chrono::milliseconds(1);
+    rcfg.handshakeMaxRetries = ces::kRudpOpenRetries;
     rudpListener_.setMinx(minx_.get());
     rudp_ = std::make_unique<minx::Rudp>(&rudpListener_, rcfg);
 
@@ -178,83 +181,39 @@ class Dialer {
     boundPort_ = 0;
   }
 
-  std::string bind(const ces::KeyPair& signer, uint64_t& sessionToken,
-                   minx::Hash& serverPubkey, std::string proto = kLuaProto) {
+  // The digest of the bind, which the signature of the ATTACH covers.
+  std::string bind(const ces::KeyPair& signer, ces::BindDigest& digest,
+                   std::string proto = kLuaProto) {
     auto run = std::make_shared<std::promise<std::string>>();
     auto fut = run->get_future();
-    auto tokenOut = std::make_shared<uint64_t>(0);
-    auto pubkeyOut = std::make_shared<minx::Hash>();
-    boost::asio::post(taskIO_, [this, &signer, proto, tokenOut, pubkeyOut, run]() {
+    auto digestOut = std::make_shared<ces::BindDigest>();
+    boost::asio::post(taskIO_, [this, signer, proto, digestOut, run]() {
       rudp_->tick(nowMicros());
       stream_ = std::make_shared<minx::RudpStream>(taskIO_.get_executor());
       if (!rudp_->registerChannel(peer_, channel_, stream_)) {
         run->set_value("rudp registerChannel failed");
         return;
       }
-      const uint64_t bindNowUs = nowMicros();
-      const std::string name = proto;
-      auto bindReq = std::make_shared<minx::Bytes>(
-          ces::buildBindRequest(name, bindNowUs, signer));
-      const auto& pkArr = signer.getPublicKeyAsHash();
-      auto clientDigest =
-          std::make_shared<std::array<uint8_t, ces::CES_PLEX_SHA256_SIZE>>(
-              ces::computeBindRequestDigest(
-                  std::span<const uint8_t>(
-                      reinterpret_cast<const uint8_t*>(name.data()),
-                      name.size()),
-                  bindNowUs,
-                  std::span<const uint8_t>(pkArr.data(), pkArr.size())));
-
-      boost::asio::async_write(
-          *stream_, boost::asio::buffer(*bindReq),
-          [this, bindReq, clientDigest, tokenOut, pubkeyOut, run](
-              const boost::system::error_code& ec, std::size_t) {
-            if (ec) {
-              run->set_value("bind write: " + ec.message());
+      ces::asyncClientBind(
+          stream_, proto, signer, std::nullopt,
+          [digestOut, run](ces::BindError e, ces::ServerHello,
+                           ces::BindDigest d) {
+            if (e != ces::BindError::None) {
+              run->set_value(std::string("bind: ") + ces::bindErrorText(e));
               return;
             }
-            auto reply = std::make_shared<
-                std::array<uint8_t, ces::CES_PLEX_BIND_REPLY_TOTAL_SIZE>>();
-            boost::asio::async_read(
-                *stream_, boost::asio::buffer(*reply),
-                [reply, clientDigest, tokenOut, pubkeyOut, run](
-                    const boost::system::error_code& ec2, std::size_t) {
-                  if (ec2) {
-                    run->set_value("bind read: " + ec2.message());
-                    return;
-                  }
-                  auto r = ces::parseBindReply(
-                      std::span<const uint8_t,
-                                ces::CES_PLEX_BIND_REPLY_TOTAL_SIZE>(
-                          reply->data(), reply->size()));
-                  if (r.status != ces::CES_PLEX_OK) {
-                    run->set_value("bind NACK from server");
-                    return;
-                  }
-                  if (!ces::verifyBindReply(
-                          r, std::span<const uint8_t>(clientDigest->data(),
-                                                      clientDigest->size()))) {
-                    run->set_value("bind reply verify failed");
-                    return;
-                  }
-                  std::memcpy(pubkeyOut->data(), r.serverPubkey.data(),
-                              pubkeyOut->size());
-                  *tokenOut = r.channelSessionToken;
-                  run->set_value("");
-                });
+            *digestOut = d;
+            run->set_value("");
           });
     });
     if (fut.wait_for(kBindTimeout) != std::future_status::ready)
       return "bind handshake timeout";
     std::string err = fut.get();
-    if (err.empty()) {
-      sessionToken = *tokenOut;
-      serverPubkey = *pubkeyOut;
-    }
+    if (err.empty()) digest = *digestOut;
     return err;
   }
 
-  std::string attach(const ces::KeyPair& signer, uint64_t sessionToken,
+  std::string attach(const ces::KeyPair& signer, const ces::BindDigest& digest,
                      uint64_t pid, uint8_t& outStatus, uint64_t& outConnId,
                      std::string& outHello) {
     ces::Bytes preamble;
@@ -262,7 +221,7 @@ class Dialer {
     ces::Signature sig = ces::signPerOp(
         signer, kVerbAttach,
         std::span<const uint8_t>(preamble.data(), preamble.size()),
-        sessionToken);
+        digest);
 
     const size_t totalSize = ces::CES_PLEX_VERB_SIZE +
                              ces::CES_PLEX_PREAMBLE_LEN_SIZE + preamble.size() +
@@ -485,13 +444,12 @@ std::string cesLuaFetch(const std::string& host, uint16_t rpcPort, uint64_t pid,
   Dialer dialer;
   if (auto e = dialer.start(peer); !e.empty()) return e;
 
-  uint64_t sessionToken = 0;
-  minx::Hash serverPk{};
-  if (auto e = dialer.bind(signer, sessionToken, serverPk); !e.empty()) return e;
+  ces::BindDigest digest{};
+  if (auto e = dialer.bind(signer, digest); !e.empty()) return e;
 
   uint64_t connId = 0;
   std::string ignoredHello;
-  if (auto e = dialer.attach(signer, sessionToken, pid, attachStatus, connId,
+  if (auto e = dialer.attach(signer, digest, pid, attachStatus, connId,
                              ignoredHello);
       !e.empty())
     return e;
@@ -1272,11 +1230,10 @@ std::string CesLuaSession::open(const std::string& host, uint16_t rpcPort,
   std::string err;
   if (!resolvePeer(host, rpcPort, peer, err)) return err;
   if (auto e = impl_->dialer.start(peer); !e.empty()) return e;
-  uint64_t token = 0;
-  minx::Hash spk{};
-  if (auto e = impl_->dialer.bind(signer, token, spk); !e.empty()) return e;
+  ces::BindDigest digest{};
+  if (auto e = impl_->dialer.bind(signer, digest); !e.empty()) return e;
   uint64_t connId = 0;
-  if (auto e = impl_->dialer.attach(signer, token, pid, attachStatus, connId,
+  if (auto e = impl_->dialer.attach(signer, digest, pid, attachStatus, connId,
                                     hello);
       !e.empty())
     return e;
@@ -1295,9 +1252,8 @@ std::string CesLuaSession::openDirect(const std::string& host, uint16_t port,
   std::string err;
   if (!resolvePeer(host, port, peer, err)) return err;
   if (auto e = impl_->dialer.start(peer); !e.empty()) return e;
-  uint64_t token = 0;
-  minx::Hash spk{};
-  if (auto e = impl_->dialer.bind(signer, token, spk, kLuaRpcProto); !e.empty())
+  ces::BindDigest digest{};
+  if (auto e = impl_->dialer.bind(signer, digest, kLuaRpcProto); !e.empty())
     return e;
   // No ATTACH: binding /ces/luarpc/1 at the instance's own port is already the
   // pipe. Start reading; a terminal program speaks first, arriving via onData.
