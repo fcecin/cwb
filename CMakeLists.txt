@@ -30,10 +30,6 @@ FetchContent_Declare(ces
   GIT_TAG        5c9ba90)
 set(CES_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(ces)
-# MINX calls Winsock and does not name it. The linker needs it after MINX.
-if(WIN32)
-  target_link_libraries(minxlib PUBLIC ws2_32 mswsock)
-endif()
 
 # md4c: a small, fast, MIT-licensed Markdown parser (GFM tables/tasklists). Its
 # md4c-html target renders Markdown straight to an HTML fragment that litehtml
