@@ -233,12 +233,14 @@ code{font-family:monospace;background:#f0f2f5;border:1px solid #e2e5ea;border-ra
 <h1>File store</h1>
 <div class=sub>host <code>%1</code></div>
 <p>This server's file store has no root listing: paths are capabilities, and
-only the operator zone is enumerable. Files live in four zones:</p>
+only the operator zone is enumerable. Files live in these zones:</p>
 <table>
 <tr><td><a href="/s/index.html">/s/</a></td><td class=d>operator-deployed files; <a href="/s/index.html">browse the catalog</a></td></tr>
 <tr><td><code>/p/&lt;path&gt;</code></td><td class=d>public zone, first-come-first-served paths</td></tr>
 <tr><td><code>/h/&lt;pubkey&gt;/&lt;path&gt;</code></td><td class=d>a signer's home zone (64-hex account key)</td></tr>
-<tr><td><code>/f/&lt;name&gt;/&lt;path&gt;</code></td><td class=d>named zones, gated by key_name or asset ownership</td></tr>
+<tr><td><code>/f/&lt;name&gt;/&lt;path&gt;</code></td><td class=d>named zones, each for the owner of its key_name</td></tr>
+<tr><td><code>/c/&lt;sha256&gt;</code></td><td class=d>sealed files, named by the hash of their content; nobody can change them</td></tr>
+<tr><td><code>/k/&lt;pubkey&gt;/&lt;label&gt;</code></td><td class=d>short texts signed by a key, such as the address of its newest sealed file</td></tr>
 </table>
 <h2 style="font-size:16px;margin:26px 0 6px">Manage files</h2>
 <div class=sub>signed by your browser identity; billed to your account</div>
@@ -1497,7 +1499,8 @@ void MainWindow::onFileFetched(const QByteArray& bytes, int code,
         QString::fromUtf8(ces::errorString(static_cast<uint8_t>(code)));
     if (code == ces::CES_ERROR_BAD_NAME)
       detail += tr(" -- file paths must start with /s/, /p/, /h/<pubkey>/ or "
-                   "/f/<name>/ (open file://%1:%2/ for the zone guide)")
+                   "/f/<name>/, or be /c/<sha256> or /k/<pubkey>/<label> "
+                   "(open file://%1:%2/ for the zone guide)")
                     .arg(curHost_)
                     .arg(curPort_);
     loadError(title, curAddr_, detail);
